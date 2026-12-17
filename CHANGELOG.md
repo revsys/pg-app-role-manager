@@ -21,6 +21,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rehome --source-schema public --target-schema <target>`.
 
 ### Fixed
+- **Read-only role missing grants on new objects**: the read-only role only got access to
+  objects created by the app role itself, because default privileges follow the role that
+  *creates* an object. Objects created by the admin user or by login users that are members
+  of the app role got no read-only grants. The event trigger now grants the read-only role
+  SELECT / EXECUTE / USAGE on objects in mapped schemas, and `init` also registers the
+  read-only default privileges for the admin user. The read-only role is recorded in a new
+  `readonly_role` column of `public.schema_ownership_config`. Re-run `init` on existing
+  databases to upgrade; it also grants on existing objects.
+- **Mapping insert SQL injection**: the schema-to-role mapping is now written with bound
+  parameters, so names containing `'` work.
+- **Trigger function placement**: the trigger function is created as
+  `public.auto_transfer_schema_ownership()` with a pinned `search_path`. Previously a second
+  `init` run created a stray copy in the app schema and left the active function unchanged.
 - **DigitalOcean Managed PostgreSQL Compatibility**: `init` no longer hard-fails when event
   trigger creation is denied. Managed PostgreSQL services that prohibit event triggers (e.g.
   DigitalOcean) now receive a clear warning and a fully-configured database; only the
