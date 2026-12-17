@@ -52,7 +52,7 @@ pub async fn execute(conn_opts: ConnectionConfig, database: String, schema: Stri
     let schema_already_exists = schema_exists(&client, &schema, verbose).await?;
     if schema_already_exists {
         // Schema exists - check if there's already a mapping for it
-        if let Some(existing_role) = get_schema_mapping(&client, &schema, verbose).await? {
+        if let Some((existing_role, existing_ro_role)) = get_schema_mapping(&client, &schema, verbose).await? {
             if existing_role != role {
                 anyhow::bail!(
                     "Schema '{}' is already mapped to role '{}'. Schema-to-role mappings are immutable after initialization. \
@@ -60,7 +60,16 @@ pub async fn execute(conn_opts: ConnectionConfig, database: String, schema: Stri
                     schema, existing_role
                 );
             }
-            // else: Same role, continue idempotently
+            if let Some(existing_ro_role) = existing_ro_role {
+                if existing_ro_role != ro_role {
+                    anyhow::bail!(
+                        "Schema '{}' is already mapped to read-only role '{}' (requested '{}'). \
+                         Pass --read-only-role {} to re-run init on this schema.",
+                        schema, existing_ro_role, ro_role, existing_ro_role
+                    );
+                }
+            }
+            // else: Same roles (or read-only role not yet recorded), continue idempotently
         }
         report.record(format!("Schema '{}'", schema), ActionOutcome::Skipped);
     } else {
@@ -163,6 +172,21 @@ pub async fn execute(conn_opts: ConnectionConfig, database: String, schema: Stri
     client.execute("RESET ROLE", &[]).await
         .context("Failed to RESET ROLE after setting default privileges")?;
 
+    // Same four defaults again, now as the connected (admin) user, so objects the
+    // admin creates in the schema are covered too. Objects created by any other
+    // role are covered by the event trigger, which grants the read-only role directly.
+    for (sql, what) in [
+        (templates.alter_default_privileges_select_tables(), "SELECT on tables"),
+        (templates.alter_default_privileges_select_sequences(), "SELECT on sequences"),
+        (templates.alter_default_privileges_execute_functions(), "EXECUTE on functions"),
+        (templates.alter_default_privileges_usage_types(), "USAGE on types"),
+    ] {
+        log_sql(&sql, 1);
+        client.execute(&sql, &[]).await
+            .with_context(|| format!("Failed to set default {} privileges (current user) for read-only role", what))?;
+        report.record(format!("Default {} ({}, objects created by current user)", what, ro_role), ActionOutcome::Updated);
+    }
+
     let sql = templates.grant_execute_functions();
     log_sql(&sql, 1);
     client.execute(&sql, &[]).await
@@ -237,6 +261,11 @@ pub async fn execute(conn_opts: ConnectionConfig, database: String, schema: Stri
         .context("Failed to create config table")?;
     report.record("Config table", ActionOutcome::Created);
 
+    let sql = templates.upgrade_config_table();
+    log_sql(sql, 1);
+    client.execute(sql, &[]).await
+        .context("Failed to add readonly_role column to config table")?;
+
     // Create trigger function (only log at verbosity level 2+)
     let sql = templates.create_trigger_function();
     log_sql(sql, 2);
@@ -270,12 +299,19 @@ pub async fn execute(conn_opts: ConnectionConfig, database: String, schema: Stri
         }
     }
 
-    // Insert initial mapping
-    let sql = templates.insert_initial_mapping();
-    log_sql(&sql, 1);
-    client.execute(&sql, &[]).await
+    // Insert initial mapping (or record the read-only role on an older mapping)
+    let sql = templates.upsert_mapping();
+    if verbose >= 1 {
+        println!("[SQL] {} -- params: [{}, {}, {}]", sql, schema, role, ro_role);
+    }
+    let changed = client.query_opt(sql, &[&schema, &role, &ro_role]).await
         .context("Failed to insert initial mapping")?;
-    report.record("Initial mapping", ActionOutcome::Updated);
+    let outcome = match changed {
+        Some(row) if row.get::<_, bool>(0) => ActionOutcome::Created,
+        Some(_) => ActionOutcome::Updated,
+        None => ActionOutcome::Skipped,
+    };
+    report.record(format!("Mapping '{}' -> '{}' (read-only '{}')", schema, role, ro_role), outcome);
 
     report.print_summary();
 
@@ -326,16 +362,19 @@ async fn event_trigger_exists(client: &Client, trigger_name: &str, verbose: u8) 
     Ok(row.is_ok())
 }
 
-async fn get_schema_mapping(client: &Client, schema: &str, verbose: u8) -> Result<Option<String>> {
-    let sql = "SELECT target_role FROM public.schema_ownership_config WHERE schema_name = $1";
+/// Returns `(target_role, readonly_role)` for an existing mapping.
+async fn get_schema_mapping(client: &Client, schema: &str, verbose: u8) -> Result<Option<(String, Option<String>)>> {
+    // `readonly_role` is read via to_jsonb so this also works on config tables
+    // created before that column existed (it reads back as NULL there).
+    let sql = "SELECT c.target_role::text, to_jsonb(c) ->> 'readonly_role' \
+               FROM public.schema_ownership_config c WHERE c.schema_name = $1";
     if verbose >= 1 {
         println!("[SQL] {} -- params: [{}]", sql, schema);
     }
-    match client.query_one(sql, &[&schema]).await {
-        Ok(row) => {
-            let role: String = row.get(0);
-            Ok(Some(role))
-        }
-        Err(_) => Ok(None),
+    match client.query_opt(sql, &[&schema]).await {
+        Ok(row) => Ok(row.map(|r| (r.get(0), r.get(1)))),
+        // No config table yet: nothing is mapped
+        Err(e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => Ok(None),
+        Err(e) => Err(anyhow::anyhow!(e).context("Failed to read existing schema mapping")),
     }
 }

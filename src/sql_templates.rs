@@ -203,26 +203,37 @@ impl SqlTemplates {
         r#"CREATE TABLE IF NOT EXISTS public.schema_ownership_config (
     schema_name name PRIMARY KEY,
     target_role name NOT NULL,
+    readonly_role name,
     created_at timestamptz DEFAULT now(),
     updated_at timestamptz DEFAULT now()
 )"#
     }
 
+    // Installs created before `readonly_role` existed need the column added.
+    pub fn upgrade_config_table(&self) -> &'static str {
+        "ALTER TABLE public.schema_ownership_config ADD COLUMN IF NOT EXISTS readonly_role name"
+    }
+
+    // Always schema-qualified: once `init` has set the database search_path to the
+    // app schema, an unqualified CREATE would land in the app schema instead of
+    // replacing the function the event trigger actually calls.
     pub fn create_trigger_function(&self) -> &'static str {
-        r#"CREATE OR REPLACE FUNCTION auto_transfer_schema_ownership()
+        r#"CREATE OR REPLACE FUNCTION public.auto_transfer_schema_ownership()
 RETURNS event_trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     obj record;
     target_role_name name;
     target_role_oid oid;
+    ro_role_name name;
     current_owner_oid oid;
 BEGIN
     FOR obj IN SELECT * FROM pg_event_trigger_ddl_commands()
     LOOP
-        SELECT target_role INTO target_role_name
+        SELECT target_role, readonly_role INTO target_role_name, ro_role_name
         FROM public.schema_ownership_config
         WHERE schema_name = obj.schema_name;
 
@@ -294,6 +305,29 @@ BEGIN
                         NULL;
                 END CASE;
             END IF;
+
+            -- Grant the read-only role access. Default privileges cannot do this:
+            -- they are keyed on the role that *creates* the object (often a login
+            -- user that is a member of the target role), not on the eventual owner.
+            IF ro_role_name IS NOT NULL
+               AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ro_role_name) THEN
+                CASE obj.object_type
+                    WHEN 'table', 'view', 'materialized view' THEN
+                        EXECUTE format('GRANT SELECT ON TABLE %s TO %I',
+                                     obj.object_identity, ro_role_name);
+                    WHEN 'sequence' THEN
+                        EXECUTE format('GRANT SELECT ON SEQUENCE %s TO %I',
+                                     obj.object_identity, ro_role_name);
+                    WHEN 'function' THEN
+                        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I',
+                                     obj.object_identity, ro_role_name);
+                    WHEN 'type' THEN
+                        EXECUTE format('GRANT USAGE ON TYPE %s TO %I',
+                                     obj.object_identity, ro_role_name);
+                    ELSE
+                        NULL;
+                END CASE;
+            END IF;
         END IF;
     END LOOP;
 END;
@@ -303,14 +337,19 @@ $$"#
     pub fn create_event_trigger(&self) -> &'static str {
         r#"CREATE EVENT TRIGGER auto_transfer_schema_ownership_trigger
 ON ddl_command_end
-EXECUTE FUNCTION auto_transfer_schema_ownership()"#
+EXECUTE FUNCTION public.auto_transfer_schema_ownership()"#
     }
 
-    pub fn insert_initial_mapping(&self) -> String {
-        format!(
-            "INSERT INTO public.schema_ownership_config (schema_name, target_role) VALUES ('{}', '{}') ON CONFLICT (schema_name) DO NOTHING",
-            self.schema, self.role
-        )
+    /// Parameterized: $1 = schema, $2 = target role, $3 = read-only role.
+    /// Fills in `readonly_role` on rows created before that column existed;
+    /// otherwise a no-op on conflict. Returns a row only when something changed.
+    pub fn upsert_mapping(&self) -> &'static str {
+        "INSERT INTO public.schema_ownership_config (schema_name, target_role, readonly_role) \
+         VALUES ($1, $2, $3) \
+         ON CONFLICT (schema_name) DO UPDATE \
+           SET readonly_role = EXCLUDED.readonly_role, updated_at = now() \
+           WHERE schema_ownership_config.readonly_role IS NULL \
+         RETURNING (xmax = 0) AS inserted"
     }
 
     pub fn alter_database_search_path(&self) -> String {
@@ -446,12 +485,45 @@ mod tests {
     }
 
     #[test]
-    fn insert_initial_mapping_contains_values() {
-        let sql = make().insert_initial_mapping();
+    fn upsert_mapping_is_parameterized() {
+        let sql = make().upsert_mapping();
         assert!(sql.contains("schema_ownership_config"));
-        assert!(sql.contains("'myschema'"));
-        assert!(sql.contains("'myrole'"));
+        assert!(sql.contains("VALUES ($1, $2, $3)"));
         assert!(sql.contains("ON CONFLICT"));
+        // No identifiers are interpolated into the statement
+        assert!(!sql.contains("myschema"));
+        assert!(!sql.contains("myrole"));
+    }
+
+    #[test]
+    fn upsert_mapping_only_fills_missing_readonly_role() {
+        let sql = make().upsert_mapping();
+        assert!(sql.contains("readonly_role IS NULL"));
+        assert!(!sql.contains("SET target_role"));
+    }
+
+    #[test]
+    fn config_table_has_readonly_role_column() {
+        assert!(make().create_config_table().contains("readonly_role name"));
+        assert!(make().upgrade_config_table().contains("ADD COLUMN IF NOT EXISTS readonly_role"));
+    }
+
+    #[test]
+    fn trigger_function_is_schema_qualified_and_pins_search_path() {
+        let sql = make().create_trigger_function();
+        assert!(sql.contains("FUNCTION public.auto_transfer_schema_ownership()"));
+        assert!(sql.contains("SET search_path = pg_catalog, pg_temp"));
+        assert!(make().create_event_trigger().contains("EXECUTE FUNCTION public.auto_transfer_schema_ownership()"));
+    }
+
+    #[test]
+    fn trigger_function_grants_readonly_role() {
+        let sql = make().create_trigger_function();
+        assert!(sql.contains("readonly_role"));
+        assert!(sql.contains("GRANT SELECT ON TABLE %s TO %I"));
+        assert!(sql.contains("GRANT SELECT ON SEQUENCE %s TO %I"));
+        assert!(sql.contains("GRANT EXECUTE ON FUNCTION %s TO %I"));
+        assert!(sql.contains("GRANT USAGE ON TYPE %s TO %I"));
     }
 
     // ── Injection prevention via embedded double quotes ──────────────────────
