@@ -878,3 +878,33 @@ Note: Unlike standard PostgreSQL, verify-ca and verify-full modes are not implem
 **Total tasks:** 31 implementation + verification tasks
 - **Completed:** 31/31 (100%) ✓
 - **Status:** TLS/SSL implementation complete and production-ready
+
+### Read-Only Role Grants for Objects Created by Any Role (2026-12-17)
+
+**Context**: The read-only role only received access to objects created by the
+app role itself. `ALTER DEFAULT PRIVILEGES` is keyed on the *creating* role,
+and `init` registered the read-only defaults only under `SET ROLE <app_role>`.
+Objects created by the admin user or by a login user that is a member of the
+app role (the usual migration flow) got no read-only grants; the event trigger
+moved ownership but added no ACL entries. Reproduced on PostgreSQL 18.1.
+
+- [x] Config table gains a nullable `readonly_role` column (new installs) plus
+      `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` for existing installs
+- [x] Event trigger grants the read-only role SELECT (tables, views, matviews,
+      sequences), EXECUTE (functions) and USAGE (types) on every DDL in a
+      mapped schema
+- [x] `init` also sets the four read-only default privileges as the connected
+      admin user (not only under `SET ROLE`)
+- [x] Mapping write is now a parameterized upsert (fixes the SQL injection via
+      `'` in schema/role names) that fills `readonly_role` on old rows and
+      reports Created / Updated / Skipped accurately
+- [x] Re-running `init` with a different `--read-only-role` than the one
+      recorded is rejected
+- [x] Trigger function is created as `public.auto_transfer_schema_ownership()`
+      with `SET search_path = pg_catalog, pg_temp`; previously a re-run of
+      `init` created a stray copy in the app schema and never updated the
+      function the trigger calls
+- [x] Verified live: upgrade of an install made by 1.1.8 (re-run `init`),
+      fresh install with `'` in schema/role names, member-user-created
+      table/identity/sequence/view/matview/function/enum all readable by a
+      login in the read-only role, INSERT denied
