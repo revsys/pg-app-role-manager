@@ -908,3 +908,9 @@ moved ownership but added no ACL entries. Reproduced on PostgreSQL 18.1.
       fresh install with `'` in schema/role names, member-user-created
       table/identity/sequence/view/matview/function/enum all readable by a
       login in the read-only role, INSERT denied
+
+### Clippy Cleanup (2026-12-17)
+
+- [x] Remove the unused `webpki-roots` dependency
+- [x] Collapse nested `if let` checks in `init` and `list-mappings`
+- [x] Derive `Default` for `SslMode`

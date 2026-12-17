@@ -206,7 +206,6 @@ it via `GRANT SELECT ON ALL SEQUENCES`.
 
 ### 11. Hygiene / simplification
 
-- [ ] Remove the unused `webpki-roots` dependency
 - [ ] Implement `std::str::FromStr` for `SslMode` instead of an inherent `from_str`
 - [ ] Share the blocked-database list (`init.rs:10`, `list_mappings.rs:31`) and
       `schema_exists` (init + rehome) in one module
