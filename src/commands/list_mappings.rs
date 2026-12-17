@@ -75,14 +75,14 @@ pub async fn execute(conn_opts: ConnectionConfig, verbose: u8) -> Result<()> {
             Ok(rows) => rows,
             Err(e) => {
                 // Check if the error is because the table doesn't exist
-                if let Some(db_err) = e.as_db_error() {
-                    if db_err.code().code() == "42P01" {
-                        // SQLSTATE 42P01: undefined_table - skip this database
-                        if verbose >= 1 {
-                            println!("  No schema_ownership_config in database '{}'", database);
-                        }
-                        continue;
+                if let Some(db_err) = e.as_db_error()
+                    && db_err.code().code() == "42P01"
+                {
+                    // SQLSTATE 42P01: undefined_table - skip this database
+                    if verbose >= 1 {
+                        println!("  No schema_ownership_config in database '{}'", database);
                     }
+                    continue;
                 }
                 if verbose >= 1 {
                     println!("Warning: Failed to query database '{}': {}", database, e);

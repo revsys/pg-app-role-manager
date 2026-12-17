@@ -60,14 +60,14 @@ pub async fn execute(conn_opts: ConnectionConfig, database: String, schema: Stri
                     schema, existing_role
                 );
             }
-            if let Some(existing_ro_role) = existing_ro_role {
-                if existing_ro_role != ro_role {
-                    anyhow::bail!(
-                        "Schema '{}' is already mapped to read-only role '{}' (requested '{}'). \
-                         Pass --read-only-role {} to re-run init on this schema.",
-                        schema, existing_ro_role, ro_role, existing_ro_role
-                    );
-                }
+            if let Some(existing_ro_role) = existing_ro_role
+                && existing_ro_role != ro_role
+            {
+                anyhow::bail!(
+                    "Schema '{}' is already mapped to read-only role '{}' (requested '{}'). \
+                     Pass --read-only-role {} to re-run init on this schema.",
+                    schema, existing_ro_role, ro_role, existing_ro_role
+                );
             }
             // else: Same roles (or read-only role not yet recorded), continue idempotently
         }
