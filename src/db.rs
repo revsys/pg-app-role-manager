@@ -6,9 +6,10 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::sync::Arc;
 use tokio_postgres::{Client, NoTls};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum SslMode {
     Disable,
+    #[default]
     Prefer,
     Require,
 }
@@ -24,12 +25,6 @@ impl SslMode {
                 s
             )),
         }
-    }
-}
-
-impl Default for SslMode {
-    fn default() -> Self {
-        SslMode::Prefer
     }
 }
 
